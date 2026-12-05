@@ -1,6 +1,6 @@
 /* Caches only the app's own code so it opens fast and offline.
    Your data is never cached here: Dropbox and exchange-rate requests go straight to the network. */
-const CACHE = 'wealth-v1';
+const CACHE = 'wealth-v2';
 const FILES = ['./', 'index.html', 'app.js', 'xlsx-lite.js', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

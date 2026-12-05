@@ -62,40 +62,89 @@
     return s;
   }
 
-  async function readXlsx(buf) {
+  function relsMap(doc) {
+    const m = {};
+    if (!doc) return m;
+    for (const r of doc.getElementsByTagName('Relationship')) m[r.getAttribute('Id')] = r.getAttribute('Target');
+    return m;
+  }
+
+  // Reads every sheet: rows (cached values, also for formula cells) and cell hyperlinks.
+  async function readWorkbook(buf) {
     const zip = await unzip(buf);
     const parser = new DOMParser();
+    const xml = async n => { const t = await zip.read(n); return t ? parser.parseFromString(t, 'application/xml') : null; };
     const shared = [];
-    const ssXml = await zip.read('xl/sharedStrings.xml');
-    if (ssXml) {
-      const doc = parser.parseFromString(ssXml, 'application/xml');
-      for (const si of doc.getElementsByTagName('si')) shared.push(textOf(si));
-    }
-    let sheetName = 'xl/worksheets/sheet1.xml';
-    if (!zip.names.includes(sheetName)) {
-      sheetName = zip.names.filter(n => /^xl\/worksheets\/[^/]+\.xml$/.test(n)).sort()[0];
-    }
-    if (!sheetName) throw new Error('No worksheet found');
-    const doc = parser.parseFromString(await zip.read(sheetName), 'application/xml');
-    const rows = [];
-    for (const r of doc.getElementsByTagName('row')) {
-      const idx = parseInt(r.getAttribute('r'), 10) - 1;
-      const row = [];
-      for (const c of r.getElementsByTagName('c')) {
-        const ref = c.getAttribute('r');
-        const t = c.getAttribute('t');
-        const v = c.getElementsByTagName('v')[0];
-        let val = null;
-        if (t === 's') val = v ? shared[parseInt(v.textContent, 10)] : null;
-        else if (t === 'inlineStr') val = textOf(c);
-        else if (v) val = v.textContent;
-        if (val !== null && val !== '') row[ref ? colIndex(ref) : row.length] = val;
+    const ss = await xml('xl/sharedStrings.xml');
+    if (ss) for (const si of ss.getElementsByTagName('si')) shared.push(textOf(si));
+    // sheet names -> files
+    const wbDoc = await xml('xl/workbook.xml');
+    const wbRels = relsMap(await xml('xl/_rels/workbook.xml.rels'));
+    const order = [];
+    if (wbDoc) {
+      for (const sh of wbDoc.getElementsByTagName('sheet')) {
+        const rid = sh.getAttribute('r:id') || sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+        let target = wbRels[rid] || '';
+        target = target.replace(/^\//, '');
+        if (!target.startsWith('xl/')) target = 'xl/' + target;
+        order.push({ name: sh.getAttribute('name'), file: target });
       }
-      rows[isNaN(idx) ? rows.length : idx] = row;
     }
-    for (let i = 0; i < rows.length; i++) if (!rows[i]) rows[i] = [];
-    return rows;
+    if (!order.length) zip.names.filter(n => /^xl\/worksheets\/[^/]+\.xml$/.test(n)).sort().forEach((f, i) => order.push({ name: 'Sheet' + (i + 1), file: f }));
+    const sheets = {};
+    for (const { name, file } of order) {
+      const doc = await xml(file);
+      if (!doc) continue;
+      const rows = [];
+      for (const r of doc.getElementsByTagName('row')) {
+        const idx = parseInt(r.getAttribute('r'), 10) - 1;
+        const row = [];
+        for (const c of r.getElementsByTagName('c')) {
+          const ref = c.getAttribute('r');
+          const t = c.getAttribute('t');
+          const v = c.getElementsByTagName('v')[0];
+          let val = null;
+          if (t === 's') val = v ? shared[parseInt(v.textContent, 10)] : null;
+          else if (t === 'inlineStr') val = textOf(c);
+          else if (v) val = v.textContent;
+          if (val !== null && val !== '') row[ref ? colIndex(ref) : row.length] = val;
+        }
+        rows[isNaN(idx) ? rows.length : idx] = row;
+      }
+      for (let i = 0; i < rows.length; i++) if (!rows[i]) rows[i] = [];
+      // hyperlinks: { "P5": "https://..." }
+      const links = {};
+      const hl = doc.getElementsByTagName('hyperlink');
+      if (hl.length) {
+        const relFile = file.replace(/([^/]+)$/, '_rels/$1.rels');
+        const rels = relsMap(await xml(relFile));
+        for (const h of hl) {
+          const rid = h.getAttribute('r:id') || h.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+          const url = rels[rid];
+          const ref = h.getAttribute('ref');
+          if (url && ref) {
+            const m = ref.split(':')[0];
+            links[m] = url;
+          }
+        }
+      }
+      sheets[name] = { rows, links };
+    }
+    return { names: order.map(o => o.name).filter(n => sheets[n]), sheets };
   }
+
+  async function readXlsx(buf) {
+    const wb = await readWorkbook(buf);
+    return wb.sheets[wb.names[0]].rows;
+  }
+
+  // Excel date serial -> "YYYY-MM-DD"
+  function serialToDate(n) {
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.round(Number(n)) * 86400000);
+    return isNaN(d) ? null : d.toISOString().slice(0, 10);
+  }
+
+  function colName(i) { let s = ''; i++; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }
 
   function readCsv(text) {
     const sep = (text.split('\n')[0].match(/;/g) || []).length > (text.split('\n')[0].match(/,/g) || []).length ? ';' : ',';
@@ -116,10 +165,11 @@
     return rows.map(r => r.map(c => (c === '' ? undefined : c)));
   }
 
+  // Returns a workbook: { names, sheets: { name: { rows, links } } }
   async function readFile(file) {
-    if (/\.csv$/i.test(file.name)) return readCsv(await file.text());
-    return readXlsx(await file.arrayBuffer());
+    if (/\.csv$/i.test(file.name)) return { names: ['CSV'], sheets: { CSV: { rows: readCsv(await file.text()), links: {} } } };
+    return readWorkbook(await file.arrayBuffer());
   }
 
-  global.XlsxLite = { readFile, readXlsx, readCsv };
+  global.XlsxLite = { readFile, readWorkbook, readXlsx, readCsv, serialToDate, colName };
 })(window);

@@ -8,7 +8,7 @@
   const APP_ID = 'wealth-vault';
   const KDF_ITER = 600000;
   const BASE = 'EUR';
-  const GROUPS = ['Bank accounts', 'Share plans', 'Pensions', 'Life insurance', 'Property', 'Other'];
+  const GROUPS = ['Bank accounts', 'Share plans', 'Pensions', 'Life insurance', 'Property', 'Family', 'Other'];
   const COLORS = ['#2a6fdb', '#e8833a', '#2f9e6e', '#9b59b6', '#d64550', '#14a3b8', '#b8860b', '#7f8c8d'];
   const LS_SETTINGS = 'wv_settings';
   const LS_LOCAL_VAULT = 'wv_local_vault';
@@ -361,6 +361,63 @@
     return out;
   }
 
+  // Reads the "Assets Register" workbook layout (a sheet with a header row containing
+  // Category / Institution / Ccy / Balance ...). Returns null when the file has a different layout.
+  const CATEGORY_GROUP = { banking: 'Bank accounts', 'share plans': 'Share plans', pensions: 'Pensions', 'life insurance': 'Life insurance', property: 'Property', family: 'Family' };
+  function parseRegister(wb) {
+    for (const name of wb.names) {
+      const { rows, links } = wb.sheets[name];
+      const hi = rows.findIndex(r => r.some(c => /^category$/i.test(String(c || '').trim())) && r.some(c => /^institution/i.test(String(c || '').trim())));
+      if (hi < 0) continue;
+      const head = rows[hi].map(c => String(c || '').trim().toLowerCase());
+      const col = re => head.findIndex(h => re.test(h));
+      const C = {
+        cat: col(/^category$/), inst: col(/^institution/), country: col(/^country$/), holder: col(/^holder|^owner/),
+        ref: col(/account|policy|reference/), type: col(/^type/), asset: col(/^asset type/), qty: col(/^qty|quantity/),
+        ccy: col(/^ccy$|^currency$/), bal: col(/^balance$/), inTotal: col(/^in total/), login: col(/^login/),
+        pw: col(/password|pin/), notes: col(/^notes?$/), link: col(/^link$/)
+      };
+      const get = (r, i) => (i < 0 || r[i] == null ? '' : String(r[i]).trim());
+      const out = [];
+      let skippedPasswords = false;
+      for (let i = hi + 1; i < rows.length; i++) {
+        const r = rows[i];
+        const inst = get(r, C.inst);
+        if (!inst) continue;
+        if (get(r, C.pw)) skippedPasswords = true;
+        const cat = get(r, C.cat);
+        const country = normCountry(get(r, C.country));
+        let notes = get(r, C.notes);
+        if (/^enter an estimated/i.test(notes)) notes = '';
+        let url = C.link >= 0 ? links[XlsxLite.colName(C.link) + (i + 1)] || '' : '';
+        if (!url && /^https?:\/\//i.test(get(r, C.link))) url = get(r, C.link);
+        const balRaw = get(r, C.bal);
+        const bal = balRaw === '' ? null : Number(balRaw);
+        out.push({
+          id: uid(), group: CATEGORY_GROUP[cat.toLowerCase()] || mapGroup(cat) || 'Other', provider: inst,
+          type: get(r, C.type), holder: normHolder(get(r, C.holder)), country,
+          currency: (get(r, C.ccy) || guessCurrency(country, get(r, C.type))).toUpperCase().slice(0, 3),
+          number: get(r, C.ref), url, username: get(r, C.login), notes, assetType: get(r, C.asset), qty: get(r, C.qty),
+          excluded: /^no$/i.test(get(r, C.inTotal)), archived: false,
+          _balance: bal != null && !isNaN(bal) ? Math.round(bal * 100) / 100 : null
+        });
+      }
+      // "Bank balances as of" date, if the workbook has one
+      let date = today();
+      for (const n of wb.names) for (const r of wb.sheets[n].rows) {
+        const k = r.findIndex(c => /balances as of/i.test(String(c || '')));
+        if (k >= 0) {
+          const v = r.slice(k + 1).find(c => c != null && c !== '');
+          if (v != null && !isNaN(Number(v))) { date = XlsxLite.serialToDate(v) || date; }
+          else if (/^\d{4}-\d{2}-\d{2}/.test(String(v))) date = String(v).slice(0, 10);
+          break;
+        }
+      }
+      return { rows: out, date, skippedPasswords };
+    }
+    return null;
+  }
+
   // ---------- views ----------
   function statusText() {
     return { saved: 'Saved', pending: 'Saving…', saving: 'Saving…', error: 'Not saved' }[state.saveStatus] || '';
@@ -443,14 +500,16 @@
 
   function totals() {
     const res = { total: 0, assets: 0, debts: 0, missingRate: new Set(), noBalance: 0, by: { group: {}, holder: {}, country: {}, currency: {} } };
+    res.excluded = 0; res.by.asset = {};
     for (const a of activeAccounts()) {
+      if (a.excluded) { res.excluded++; continue; }
       const l = latest(a);
       if (!l) { res.noBalance++; continue; }
       const v = toBase(l.v, a.currency);
       if (v == null) { res.missingRate.add(a.currency); continue; }
       res.total += v; if (v >= 0) res.assets += v; else res.debts += v;
       const add = (k, key) => { key = key || '(none)'; res.by[k][key] = (res.by[k][key] || 0) + v; };
-      add('group', a.group); add('holder', a.holder); add('country', a.country); add('currency', a.currency);
+      add('group', a.group); add('holder', a.holder); add('country', a.country); add('currency', a.currency); if (a.assetType) add('asset', a.assetType);
     }
     return res;
   }
@@ -476,7 +535,7 @@
       <div class="muted">Total net worth</div>
       <div class="big">${fmt(t.total, BASE, true)}</div>
       ${t.debts < 0 ? `<div class="split"><span>Assets <b>${fmt(t.assets, BASE, true)}</b></span><span>Loans <b class="neg">${fmt(t.debts, BASE, true)}</b></span></div>` : ''}
-      <div class="hint">${n} accounts · rates ${rates ? 'from ' + fmtDate(rates.date) : Object.keys(state.data.rateOverrides || {}).length ? 'entered manually' : 'not loaded yet'}</div>
+      <div class="hint">${n} accounts${t.excluded ? ` (${t.excluded} not counted in net worth)` : ''} · rates ${rates ? 'from ' + fmtDate(rates.date) : Object.keys(state.data.rateOverrides || {}).length ? 'entered manually' : 'not loaded yet'}</div>
       ${t.noBalance ? `<div class="warn">${t.noBalance} account${t.noBalance > 1 ? 's have' : ' has'} no balance yet. <button class="link" data-action="tab" data-tab="update">Enter balances</button></div>` : ''}
       ${t.missingRate.size ? `<div class="warn">No exchange rate for ${[...t.missingRate].map(esc).join(', ')}: those accounts are left out. <button class="link" data-action="tab" data-tab="settings">Fix in Settings</button></div>` : ''}
       <button class="primary" data-action="tab" data-tab="update">Update balances</button>
@@ -486,6 +545,7 @@
       <section class="card"><h3>By owner</h3>${bars(t.by.holder)}</section>
       <section class="card"><h3>By country</h3>${bars(t.by.country)}</section>
       <section class="card"><h3>By currency</h3>${bars(t.by.currency)}</section>
+      ${Object.keys(t.by.asset).length ? `<section class="card"><h3>By asset class</h3>${bars(t.by.asset)}</section>` : ''}
     </div>`;
   }
 
@@ -494,7 +554,7 @@
     const eur = l ? toBase(l.v, a.currency) : null;
     const stale = l && (Date.now() - new Date(l.d).getTime()) > 62 * 86400000;
     return `<button class="acc-row ${a.archived ? 'archived' : ''}" data-action="view-account" data-id="${a.id}">
-      <span class="acc-main"><span class="acc-title">${esc(a.provider)}</span><span class="acc-sub">${esc(a.type || '—')}${a.holder ? ' · ' + esc(a.holder) : ''}${a.country ? ' · ' + esc(a.country) : ''}</span></span>
+      <span class="acc-main"><span class="acc-title">${esc(a.provider)}</span><span class="acc-sub">${esc(a.type || '—')}${a.holder ? ' · ' + esc(a.holder) : ''}${a.country ? ' · ' + esc(a.country) : ''}${a.excluded ? ' · not in net worth' : ''}</span></span>
       <span class="acc-bal"><span class="${l && l.v < 0 ? 'neg' : ''}">${l ? fmt(l.v, a.currency) : '<span class="muted">no balance</span>'}</span>
       ${l && a.currency !== BASE ? `<span class="acc-sub">≈ ${fmt(eur, BASE, true)}</span>` : ''}
       ${l ? `<span class="acc-sub ${stale ? 'stale' : ''}">${fmtDate(l.d)}</span>` : ''}</span>
@@ -558,6 +618,7 @@
     for (const m of ms) {
       const end = monthEnd(m);
       for (const a of state.data.accounts) {
+        if (a.excluded) continue;
         const v = balanceAt(a, end);
         if (v == null) continue;
         const e = toBase(v, a.currency); if (e == null) continue;
@@ -672,7 +733,7 @@
       <p class="muted">${esc(a.type || '')}${a.archived ? ' · archived' : ''}</p>
       <dl class="details">
         <dt>Balance</dt><dd><b class="${l && l.v < 0 ? 'neg' : ''}">${l ? fmt(l.v, a.currency) : '–'}</b>${l && a.currency !== BASE ? ` <span class="muted">≈ ${fmt(toBase(l.v, a.currency), BASE, true)}</span>` : ''}${l ? `<div class="hint">${fmtDate(l.d)}</div>` : ''}</dd>
-        <dt>Type of asset</dt><dd>${esc(a.group)}</dd>
+        <dt>Type of asset</dt><dd>${esc(a.group)}${a.assetType ? ' · ' + esc(a.assetType) : ''}${a.qty ? ` · ${esc(a.qty)} shares` : ''}${a.excluded ? '<div class="hint">Not counted in net worth</div>' : ''}</dd>
         <dt>Owner</dt><dd>${esc(a.holder || '–')}</dd>
         <dt>Country</dt><dd>${esc(a.country || '–')} · ${esc(a.currency)}</dd>
         <dt>Account / policy no.</dt><dd>${a.number ? `<span class="mono">${esc(show ? a.number : mask(a.number))}</span> <button class="link" data-action="toggle-number" data-id="${a.id}">${show ? 'Hide' : 'Show'}</button> <button class="link" data-action="copy" data-what="number" data-id="${a.id}">Copy</button>` : '–'}</dd>
@@ -704,8 +765,11 @@
         ${field('number', 'Account / policy number', a.number, 'autocomplete="off"')}
         ${field('url', 'Login page link', a.url, 'type="url" placeholder="https://"')}
         ${field('username', 'Username / customer ID', a.username, 'autocomplete="off"')}
+        <div class="two">${field('assetType', 'Asset class', a.assetType || '', 'list="dl-asset" placeholder="Cash, Shares…"')}${field('qty', 'Number of shares', a.qty || '', 'inputmode="decimal"')}</div>
+        <datalist id="dl-asset">${['Cash', 'Deposits', 'Shares', 'Funds & trading', 'Pension', 'Insurance', 'Property', 'Mortgage'].map(p => `<option value="${p}">`).join('')}</datalist>
         <label>Notes<textarea name="notes" rows="3">${esc(a.notes)}</textarea></label>
         ${isNew ? `<div class="two">${field('balance', 'Current balance (optional)', '', 'inputmode="decimal"')}<label>Date<input type="date" name="bdate" value="${today()}"></label></div>` : ''}
+        <label class="check"><input type="checkbox" name="excluded" ${a.excluded ? 'checked' : ''}> Don't count in net worth (e.g. children's accounts)</label>
         <label class="check"><input type="checkbox" name="archived" ${a.archived ? 'checked' : ''}> Archived (closed account, left out of totals)</label>
         <p class="hint">Don't store passwords here. Keep them in a password manager.</p>
         <div class="row modal-actions">
@@ -715,22 +779,28 @@
       </form>`;
   }
   function modalImport() {
-    const rows = state.importRows;
-    if (!rows) return `
+    const imp = state.importRows;
+    if (!imp) return `
       <h2>Import spreadsheet</h2>
       <p>Choose your accounts spreadsheet (.xlsx or .csv). It's read on this device only.</p>
-      <p class="hint">Expected columns: provider, country, holder, account/policy number, account type. Rows under titles like “Pension Funds” or “Property” are sorted into those types.</p>
+      <p class="hint">Works with the “Assets Register” workbook (Register sheet: balances, links, login IDs) and with the simple list (provider, country, holder, number, type). Accounts already in the app are updated, not added twice. Passwords in the file are never imported.</p>
       <input type="file" accept=".xlsx,.csv" data-input="import-file">
       ${state.error ? `<p class="error">${esc(state.error)}</p>` : ''}
       <div class="row modal-actions"><button data-action="close">Cancel</button></div>`;
-    const dup = rows.filter(r => r._dup).length;
+    const rows = imp.rows;
+    const upd = rows.filter(r => r._match).length;
+    const withBal = rows.filter(r => r._balance != null).length;
+    const missing = imp.missing.length;
     return `
       <h2>Check the import</h2>
-      <p>${rows.length} accounts found${dup ? `, ${dup} already in the app (they will be skipped)` : ''}. You can fix details later. Currencies are guessed from the country, so please check them.</p>
-      <div class="scroll"><table class="table small"><thead><tr><th>Type</th><th>Provider</th><th>Account</th><th>Owner</th><th>Cur.</th><th>No.</th></tr></thead><tbody>
-      ${rows.map(r => `<tr class="${r._dup ? 'muted' : ''}"><td>${esc(r.group)}</td><td>${esc(r.provider)}</td><td>${esc(r.type)}${r.url ? ' 🔗' : ''}</td><td>${esc(r.holder)}</td><td>${esc(r.currency)}</td><td class="mono">${esc(mask(r.number))}</td></tr>`).join('')}
+      <p>${rows.length} accounts found: ${rows.length - upd} new${upd ? `, ${upd} already in the app (details will be updated, balance history kept)` : ''}.${withBal ? ` ${withBal} have a balance.` : ' Currencies are guessed from the country, so please check them.'}</p>
+      ${withBal ? `<label class="inline">Balances are as of <input type="date" data-input="import-date" value="${esc(imp.date)}"></label>` : ''}
+      ${imp.skippedPasswords ? '<p class="hint">The file has passwords. They were left out on purpose: keep them in a password manager.</p>' : ''}
+      <div class="scroll"><table class="table small"><thead><tr><th></th><th>Type</th><th>Provider</th><th>Account</th><th>Owner</th><th class="num">Balance</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${r._match ? '<span class="muted">update</span>' : '<b>new</b>'}</td><td>${esc(r.group)}</td><td>${esc(r.provider)}</td><td>${esc(r.type)}${r.url ? ' 🔗' : ''}${r.excluded ? ' <span class="muted">(not in total)</span>' : ''}</td><td>${esc(r.holder)}</td><td class="num">${r._balance != null ? fmt(r._balance, r.currency, true) : '–'}</td></tr>`).join('')}
       </tbody></table></div>
-      <div class="row modal-actions"><button data-action="close">Cancel</button><button class="primary" data-action="do-import">Add ${rows.length - dup} accounts</button></div>`;
+      ${missing ? `<label class="check"><input type="checkbox" data-input="import-remove" ${imp.remove ? 'checked' : ''}> Remove the ${missing} account${missing > 1 ? 's' : ''} in the app that ${missing > 1 ? 'are' : 'is'} not in this file (${imp.missing.slice(0, 4).map(a => esc(a.provider + ' ' + (a.type || ''))).join(', ')}${missing > 4 ? '…' : ''})</label>` : ''}
+      <div class="row modal-actions"><button data-action="close">Cancel</button><button class="primary" data-action="do-import">Import</button></div>`;
   }
   function safeUrl(u) {
     try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? x.href : '#'; } catch (e) { return '#'; }
@@ -859,11 +929,30 @@
     'confirm-yes'() { const m = state.modal; if (m && m.onYes) m.onYes(); },
     'open-import'() { state.importRows = null; state.error = ''; state.modal = { type: 'import' }; render(); },
     'do-import'() {
-      const add = state.importRows.filter(r => !r._dup).map(r => { const c = Object.assign({}, r); delete c._dup; return c; });
-      state.data.accounts.push(...add);
+      const imp = state.importRows;
+      const d = imp.date || today();
+      let added = 0, updated = 0, removed = 0;
+      const fields = ['group', 'provider', 'type', 'holder', 'country', 'currency', 'number', 'url', 'username', 'notes', 'assetType', 'qty', 'excluded'];
+      for (const r of imp.rows) {
+        let a = r._match ? findAcc(r._match) : null;
+        if (a) {
+          for (const k of fields) if (r[k] !== undefined && r[k] !== '' && r[k] !== null) a[k] = r[k];
+          a.excluded = !!r.excluded; a.archived = false;
+          updated++;
+        } else {
+          a = {}; for (const k in r) if (!k.startsWith('_')) a[k] = r[k];
+          a.history = []; state.data.accounts.push(a); added++;
+        }
+        if (r._balance != null) { a.history = (a.history || []).filter(h => h.d !== d); a.history.push({ d, v: r._balance }); }
+      }
+      if (imp.remove && imp.missing.length) {
+        const gone = new Set(imp.missing.map(a => a.id));
+        state.data.accounts = state.data.accounts.filter(a => !gone.has(a.id)); removed = gone.size;
+      }
       state.importRows = null; state.modal = null; changed();
-      state.tab = 'accounts'; render(); toast(add.length + ' accounts added');
-      if (add.some(a => a.currency !== BASE)) refreshRates(true);
+      state.tab = 'overview'; render();
+      toast([added && added + ' added', updated && updated + ' updated', removed && removed + ' removed'].filter(Boolean).join(', ') || 'Nothing changed', 3500);
+      if (state.data.accounts.some(a => a.currency !== BASE && !rateFor(a.currency))) refreshRates(true);
     },
     'refresh-rates'() { refreshRates(false); },
     async 'export-backup'() {
@@ -936,9 +1025,10 @@
     account(f) {
       const m = state.modal;
       const a = m.acc;
-      ['group', 'provider', 'type', 'holder', 'country', 'number', 'url', 'username', 'notes'].forEach(k => { a[k] = f[k].value.trim(); });
+      ['group', 'provider', 'type', 'holder', 'country', 'number', 'url', 'username', 'notes', 'assetType', 'qty'].forEach(k => { a[k] = f[k].value.trim(); });
       a.currency = f.currency.value.trim().toUpperCase() || BASE;
       a.archived = f.archived.checked;
+      a.excluded = f.excluded.checked;
       if (m.isNew) {
         const v = num(f.balance.value);
         if (!isNaN(v)) a.history.push({ d: f.bdate.value || today(), v });
@@ -1025,16 +1115,33 @@
     const el = ev.target;
     if (el.dataset.input === 'import-file' && el.files[0]) {
       try {
-        const rows = await XlsxLite.readFile(el.files[0]);
-        const parsed = parseSheet(rows);
-        if (!parsed.length) throw new Error('No accounts found in this file.');
-        const keyOf = a => (a.provider + '|' + a.number + '|' + a.type).toLowerCase();
-        const have = new Set(state.data.accounts.map(keyOf));
-        parsed.forEach(p => { p._dup = have.has(keyOf(p)); });
-        state.importRows = parsed; state.error = '';
+        const wb = await XlsxLite.readFile(el.files[0]);
+        const reg = parseRegister(wb);
+        let rows, date = today(), skippedPasswords = false;
+        if (reg) ({ rows, date, skippedPasswords } = reg);
+        else rows = parseSheet(wb.sheets[wb.names[0]].rows);
+        if (!rows.length) throw new Error('No accounts found in this file.');
+        // match with accounts already in the app: by account number, else provider + type
+        const norm = x => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const used = new Set();
+        const find = r => {
+          const n = norm(r.number);
+          let m = n && state.data.accounts.find(a => !used.has(a.id) && norm(a.number) === n);
+          if (!m) m = state.data.accounts.find(a => !used.has(a.id) && norm(a.provider) === norm(r.provider) && norm(a.type) === norm(r.type));
+          if (!m && !n) m = state.data.accounts.find(a => !used.has(a.id) && !norm(a.number) && norm(r.type) && norm(a.type).includes(norm(r.type).replace(/^shares/, '')) && norm(r.provider).startsWith(norm(a.provider).slice(0, 6)));
+          if (m) used.add(m.id);
+          return m;
+        };
+        rows.forEach(r => { const m = find(r); r._match = m ? m.id : null; });
+        const missing = state.data.accounts.filter(a => !used.has(a.id));
+        // tick "remove" by default only when those accounts hold no balances yet (a plain earlier import)
+        const remove = missing.length > 0 && missing.every(a => !(a.history || []).length);
+        state.importRows = { rows, date, skippedPasswords, missing, remove }; state.error = '';
       } catch (e) { state.error = 'Could not read the file: ' + e.message; }
       render();
     }
+    if (el.dataset.input === 'import-date' && state.importRows) state.importRows.date = el.value;
+    if (el.dataset.input === 'import-remove' && state.importRows) state.importRows.remove = el.checked;
   });
   window.addEventListener('beforeunload', ev => { if (state.saveStatus === 'pending' || state.saveStatus === 'saving') { saveNow(); ev.preventDefault(); ev.returnValue = ''; } });
 

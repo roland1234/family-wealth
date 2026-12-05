@@ -21,7 +21,7 @@ About 15 minutes, once. You need your GitHub and Dropbox accounts.
 ## 3. First start (Roland)
 1. Open the app, choose **Dropbox**, paste the app key, and pick a file location inside a folder you share with Zélia, e.g. `/Family/Wealth/wealth.vault`.
 2. Sign in to Dropbox, then create the shared password. **Write it down somewhere safe.** If it is lost, nobody can open the data.
-3. Settings → **Import spreadsheet**, choose `Assets_Roland&Zélia.xlsx`, check the list, add.
+3. Settings → **Import spreadsheet**, choose your Assets Register workbook (or the old simple list), check the list, import. Re-importing later updates accounts instead of adding them twice. Passwords in the file are never imported.
 4. Check currencies, then enter balances with **Update balances**. Enter mortgages and loans as negative numbers.
 
 ## 4. Zélia and the iPhones
